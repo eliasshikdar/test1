@@ -1,0 +1,263 @@
+
+
+
+<?php
+
+require __DIR__ . '/../includes/dbconfig.php';
+
+header('Content-Type: application/json');
+header('Access-Control-Allow-Origin: *');
+header('Access-Control-Allow-Methods: POST');
+header('Access-Control-Allow-Headers: Content-Type, apikey, secretecode, Authorization');
+
+    $json_data = file_get_contents( 'php://input' );
+    $data = json_decode( $json_data, true );
+
+    if (empty( $data[ 'id_token'] ) OR empty( $data[ 'platform'] )  ) 
+    {
+        $response_error['status'] ="failed";
+        $response_error['reason'] ="Missing Required Parameters";
+        $response_error['requested_data'] = $data;
+        echo json_encode( $response_error);
+        exit;
+    }
+
+   
+    //------------------------API Authorization Validation--------------------
+    $API_Authorization = $nsn_partner_class->API_Authentication_Validation();
+    if ($API_Authorization['status'] != 'ok') {
+        echo json_encode($API_Authorization);
+        exit;
+    }
+ 
+    $user = $nsn_google_login_class->authenticateGoogleUser($data);
+
+    $ftm_partner_id = $API_Authorization['data']['ftm_partner_id'];  
+    $umail = $user['email']; 
+    $member_id = $user['member_id'] ?? null;
+    $platform = $user['platform'];
+
+    $password = bin2hex(random_bytes(8));
+    $hashedPassword = password_hash($password, PASSWORD_DEFAULT);
+
+    if (!$member_id) {
+        $post_data = [
+            'user_access_level' => "user",
+            'email' => $user['email'],
+            'fullname' => $user['username'] ?? null,
+            'isd_code' => $user['isd_code'] ?? null,
+            'mobile' => $user['mobile'] ?? null,
+            'dob' => $user['dob'] ?? null,
+            'gender' => $user['gender'] ?? null,
+            'address' => $user['address'] ?? null,
+            'city' => $user['city'] ?? null,
+            'state' => $user['state'] ?? null,
+            'postal_code' => $user['postal_code'] ?? null,
+            'country' => $user['country'] ?? null,
+            'status' => "active",
+            'expire_user' => $user['expire_user'] ?? null,
+            'language' => $user['language'] ?? "en",
+            'currency' => $user['currency'] ?? "USD",
+            'passwd' => $hashedPassword,
+            'passwd2' => $hashedPassword
+        ];
+
+        $Member_Data = $nsn_usermgt_class->B2C_API_Create_Member_Profile( $ftm_partner_id, $member_id, $post_data, $API_Authorization ); 
+        $member_id = $Member_Data['member_id'] ?? null;
+    }
+
+    $Data = $nsn_usermgt_class->B2C_User_API_Login($ftm_partner_id, $umail, null, $API_Authorization,true);
+
+    echo json_encode($Data, JSON_PRETTY_PRINT);
+
+
+
+==========================================
+<?php 
+
+class NSN_GoogleLogin {  
+
+    private PDO $pdo;
+    private string $clientId;
+    private array $nsn_master;
+    public function __construct(PDO $conn, array $Master_Configuration, string $clientId) {
+        $this->pdo = $conn;
+        $this->nsn_master = $Master_Configuration;
+        $this->clientId = $clientId;
+    }
+
+    public function authenticateGoogleUser(array $body) {
+        try{
+
+            if (empty($body['id_token'])) {
+                $response_error['status'] ="failed";
+                $response_error['reason'] ="id_token missing"; 
+                return  $response_error;
+                exit; 
+            }
+
+            if (empty($body['platform'])) {
+                $response_error['status'] ="failed";
+                $response_error['reason'] ="platform is required"; 
+                return  $response_error;
+                exit; 
+            }
+
+            $platform = $body['platform'];
+
+            // Verify token directly with Google API 
+            $url = 'https://oauth2.googleapis.com/tokeninfo?id_token=' . urlencode($body['id_token']);
+
+            $ch = curl_init($url);
+            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+            curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
+            curl_setopt($ch, CURLOPT_TIMEOUT, 10); 
+            curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/json']);
+            $response_token_json_data = curl_exec($ch);
+            $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            curl_close($ch);
+
+            if (!$response_token_json_data || $httpCode !== 200) {
+                $response_error['status'] ="failed";
+                $response_error['reason'] ="Failed to fetch token info from Google"; 
+                return  $response_error;
+                exit;
+            }
+
+            $payload = json_decode($response_token_json_data, true);
+
+            if (!$payload || empty($payload['email'])) 
+            {
+                $response_error['status'] ="failed";
+                $response_error['reason'] ="Invalid Google ID token or email missing"; 
+                return  $response_error;
+                exit;
+            }
+
+            // Validate token
+            if (!isset($payload['aud']) || $payload['aud'] !== $this->clientId) { 
+                $response_error['status'] ="failed";
+                $response_error['reason'] ="Token audience mismatch"; 
+                return  $response_error;
+                exit;
+            }
+            if (!isset($payload['exp']) || (int)$payload['exp'] < time()) { 
+                $response_error['status'] ="failed";
+                $response_error['reason'] ="Token expired"; 
+                return  $response_error;
+                exit;
+            }
+
+            if (!isset($payload['iss']) || !in_array($payload['iss'], ['accounts.google.com', 'https://accounts.google.com'])) {
+                $response_error['status'] ="failed";
+                $response_error['reason'] ="Invalid token issuer"; 
+                return  $response_error;
+                exit;
+            }
+
+            // Check user in m_admin
+            $stmt = $this->pdo->prepare("SELECT * FROM m_admin WHERE email = :email LIMIT 1");
+            $stmt->execute([':email' => $payload['email']]);
+            $user = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
+
+            return [
+                'email' => $payload['email'],
+                'username' => $payload['name'] ?? null,
+                'isd_code' => '+88',
+                'member_id' => $user['member_id'] ?? null,
+                'platform'=>$platform
+            ];
+        }  
+        catch (\Exception $e) {
+            return [
+                'status' => "failed",
+                'reason' => $e->getMessage()
+            ];
+        }
+    }
+
+}
+
+
+
+
+=========================================================================
+
+<?php
+
+require __DIR__ . '/../../sdk_resources/google_sdk/vendor/autoload.php';
+ 
+
+class NSN_GoogleLogin {
+
+    private PDO $pdo;
+    private string $clientId;
+    private array $nsn_master;
+
+    public function __construct(PDO $conn, array $Master_Configuration, string $clientId) {
+        $this->pdo = $conn;
+        $this->nsn_master = $Master_Configuration;
+        $this->clientId = $clientId;
+    }
+
+    public function authenticateGoogleUser(array $body) {
+        try {
+            // Validate id_token
+            if (empty($body['id_token'])) {
+                return [
+                    'status' => "failed",
+                    'reason' => "id_token missing"
+                ];
+            }
+
+            // Validate platform
+            if (!isset($body['platform']) || trim($body['platform']) === '') {
+                return [
+                    'status' => "failed",
+                    'reason' => "platform is required"
+                ];
+            }
+
+            $platform = $body['platform'];
+            $idToken = $body['id_token'];
+
+            // Use Google Client to verify ID token
+            $client = new \Google_Client(['client_id' => $this->clientId]);
+            $payload = $client->verifyIdToken($idToken);
+
+            if (!$payload || empty($payload['email'])) {
+                return [
+                    'status' => "failed",
+                    'reason' => "Invalid Google ID token or email missing"
+                ];
+            }
+
+            // Check user in m_admin
+            $stmt = $this->pdo->prepare("SELECT * FROM m_admin WHERE email = :email LIMIT 1");
+            $stmt->execute([':email' => $payload['email']]);
+            $user = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
+
+            if (empty($user)) {
+                return [
+                    'status' => "failed",
+                    'reason' => "Authentication failed. No user found with email.",
+                    'partner_id' => $body['partner_id'] ?? null,
+                    'API_Authorization' => $body['API_Authorization'] ?? []
+                ];
+            }
+
+            return [
+                'status' => "ok",
+                'email' => $payload['email'],
+                'username' => $payload['name'] ?? null,
+                'isd_code' => '+88',
+                'member_id' => $user['member_id'] ?? null,
+                'platform' => $platform
+            ];
+
+        } catch (\Exception $e) {
+            return ['status' => "failed", 'reason' => $e->getMessage()];
+        }
+    }
+}
+
